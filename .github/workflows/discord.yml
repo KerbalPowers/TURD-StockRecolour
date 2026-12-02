@@ -1,0 +1,52 @@
+name: Discord push notification
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post push summary to Discord
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK }}
+          MAX_COMMITS: 10
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "DISCORD_WEBHOOK secret is not set, skipping."
+            exit 0
+          fi
+
+          ev="$GITHUB_EVENT_PATH"
+          ref=$(jq -r '.ref' "$ev")
+          name=${ref#refs/heads/}
+          name=${name#refs/tags/}
+          kind=branch
+          [[ "$ref" == refs/tags/* ]] && kind=tag
+
+          message=""
+          if [ "$(jq -r '.deleted' "$ev")" = true ]; then
+            message="\`$name\`: $kind deleted"
+          elif [ "$(jq -r '.created' "$ev")" = true ]; then
+            message="\`$name\`: $kind created"
+          fi
+
+          if [ "$kind" = branch ] && [ "$(jq -r '.deleted' "$ev")" != true ]; then
+            commits=$(jq -r --argjson n "$MAX_COMMITS" '
+              (.commits | reverse) as $c
+              | ($c[:$n][] | "`\(.id[0:7])`: \(.message | split("\n")[0] | .[0:150])"),
+                (if ($c | length) > $n then "... and \(($c | length) - $n) more" else empty end)
+            ' "$ev")
+            if [ -n "$commits" ]; then
+              [ -n "$message" ] && message+=$'\n'
+              message+="$commits"
+            fi
+          fi
+
+          [ -z "$message" ] && exit 0
+          message=${message:0:1990}
+
+          jq -n --arg content "$message" '{content: $content}' \
+            | curl -fsS --max-time 15 -H "Content-Type: application/json" -d @- "$WEBHOOK_URL"
